@@ -12,11 +12,11 @@ var (
 	// eventLinePrefix and dataLinePrefix match field lines without assuming
 	// the leading space. Per the SSE spec the single space after the colon is
 	// optional and stripped, so `event:content_block_delta` and `data:{...}`
-	// (emitted by some backends, notably the Qwen MaaS Anthropic app) are as
-	// valid as the spaced form. Classification matches these bare prefixes and
-	// trims one optional space; BuildEventFrame still emits the canonical
-	// spaced form — a rebuilt frame with an empty event name is dropped by
-	// clients that dispatch on the SSE event name.
+	// (emitted by Qwen MaaS / Kimi and similar backends) are as valid as the
+	// spaced form. Classification matches these bare prefixes and trims one
+	// optional space; BuildEventFrame still emits the canonical spaced form —
+	// a rebuilt frame with an empty event name is dropped by clients that
+	// dispatch on the SSE event name.
 	eventLinePrefix = []byte("event:")
 	dataLinePrefix  = []byte("data:")
 	fieldSpace      = []byte(" ")
