@@ -47,6 +47,7 @@ type App struct {
 	metricsServer   *http.Server
 	gatewayServer   *http.Server
 	apiServer       *http.Server
+	engineServer    *http.Server
 	grpcServer      *grpc.Server
 	grpcController  *api.Controller
 	metricsGatherer prometheus.Gatherer
@@ -373,6 +374,12 @@ func (e *App) GatewayServer() *http.Server {
 	if e.gatewayServer != nil {
 		return e.gatewayServer
 	}
+	// The data plane can be switched off entirely (GUARDRAILS_DATA_PLANE_ENABLED),
+	// which also drops the upstream requirement: the process then serves only the
+	// engine API and/or the management API.
+	if !e.cfg.DataPlaneEnabled {
+		return nil
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", livenessHandler)
 	mux.HandleFunc("GET /readyz", readinessHandler)
@@ -418,17 +425,20 @@ func (e *App) Start(ctx context.Context) error {
 			"retention", e.cfg.Audit.Retention.String())
 	}
 
-	gatewaySrv := e.GatewayServer()
-	go func() {
-		if e.cfg.Upstream.BaseURL == "" && len(e.cfg.Upstream.PathBaseURLs) == 0 {
-			logging.Info(ctx, "Starting gateway server (scan-only: no upstream configured, proxy requests return 502)", "addr", gatewaySrv.Addr)
-		} else {
-			logging.Info(ctx, "Starting gateway server", "addr", gatewaySrv.Addr, "upstream", e.cfg.Upstream.BaseURL)
-		}
-		if err := gatewaySrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logging.Error(ctx, "gateway server error", err)
-		}
-	}()
+	if gatewaySrv := e.GatewayServer(); gatewaySrv != nil {
+		go func() {
+			if e.cfg.Upstream.BaseURL == "" && len(e.cfg.Upstream.PathBaseURLs) == 0 {
+				logging.Info(ctx, "Starting gateway server (scan-only: no upstream configured, proxy requests return 502)", "addr", gatewaySrv.Addr)
+			} else {
+				logging.Info(ctx, "Starting gateway server", "addr", gatewaySrv.Addr, "upstream", e.cfg.Upstream.BaseURL)
+			}
+			if err := gatewaySrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logging.Error(ctx, "gateway server error", err)
+			}
+		}()
+	} else {
+		logging.Info(ctx, "Data plane disabled; no gateway listener started (GUARDRAILS_DATA_PLANE_ENABLED=false)")
+	}
 
 	metricsSrv := e.MetricsServer()
 	go func() {
@@ -457,6 +467,22 @@ func (e *App) Start(ctx context.Context) error {
 			logging.Info(ctx, "Starting management REST server (grpc-gateway)", "addr", apiSrv.Addr)
 			if err := apiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				logging.Error(ctx, "management REST server error", err)
+			}
+		}()
+	}
+
+	// Engine-only API: a separate, token-authenticated listener for callers that
+	// already own a gateway and want the masking engine as a component. Bound
+	// explicitly so a busy address fails the boot instead of only being logged.
+	if engineSrv := e.EngineServer(); engineSrv != nil {
+		engineLis, lisErr := net.Listen("tcp", engineSrv.Addr)
+		if lisErr != nil {
+			return fmt.Errorf("listen engine API on %s: %w", engineSrv.Addr, lisErr)
+		}
+		go func() {
+			logging.Info(ctx, "Starting engine API server", "addr", engineSrv.Addr)
+			if serveErr := engineSrv.Serve(engineLis); serveErr != nil && serveErr != http.ErrServerClosed {
+				logging.Error(ctx, "engine API server error", serveErr)
 			}
 		}()
 	}
@@ -493,6 +519,14 @@ func (e *App) Start(ctx context.Context) error {
 		var apiErr error
 		if e.apiServer != nil {
 			apiErr = e.apiServer.Shutdown(shutdownCtx)
+		}
+
+		// Drain the engine API before the store closes: /v1/mask writes masking
+		// state, so an in-flight call must finish or the caller would hold
+		// masked text that can no longer be unmasked.
+		var engineErr error
+		if e.engineServer != nil {
+			engineErr = e.engineServer.Shutdown(shutdownCtx)
 		}
 
 		// Gracefully stop the management gRPC server, bounded by shutdownCtx: if
@@ -532,7 +566,7 @@ func (e *App) Start(ctx context.Context) error {
 			storeErr = e.store.Close()
 		}
 
-		return multierr.Combine(gatewayErr, apiErr, metricsErr, storeErr)
+		return multierr.Combine(gatewayErr, apiErr, engineErr, metricsErr, storeErr)
 	}
 
 	health.SetLiveness(true)
